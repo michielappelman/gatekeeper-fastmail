@@ -409,7 +409,7 @@ describe("contact changes", () => {
     await session.deleteContact("c2");
     const [[actionId, description]] = queue.submitAction.mock.calls;
     expect(description).not.toHaveProperty("actionKind");
-    expect(description).not.toHaveProperty("autoApprovable");
+    expect(description).toHaveProperty("autoApprovable", false);
     await approve(actionId);
     expect(jmap.cards.map(card => card.id)).not.toContain("c2");
   });

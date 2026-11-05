@@ -93,7 +93,7 @@ describe("masked email", () => {
     const description = queue.submitAction.mock.calls[0]![1];
     expect(description).toMatchObject({ title: "Delete Fastmail masked email", implementsRevert: false });
     expect(description).not.toHaveProperty("actionKind");
-    expect(description).not.toHaveProperty("autoApprovable");
+    expect(description).toHaveProperty("autoApprovable", false);
     expect(JSON.stringify(description)).toContain("a.b@fastmail.com");
     expect(calls.every(([name]) => name === "MaskedEmail/get")).toBe(true);
   });

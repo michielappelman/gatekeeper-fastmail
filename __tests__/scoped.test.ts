@@ -526,7 +526,7 @@ describe("drafts beyond this connection's", () => {
     const [update, remove, , createdUpdate] = queue.submitAction.mock.calls.map(call => call[1]);
     for (const submitted of [update, remove]) {
       expect(submitted).not.toHaveProperty("actionKind");
-      expect(submitted).not.toHaveProperty("autoApprovable");
+      expect(submitted).toHaveProperty("autoApprovable", false);
     }
     expect(createdUpdate).toMatchObject({ actionKind: { tag: "draftUpdate" }, autoApprovable: true });
   });

@@ -1325,7 +1325,7 @@ async function stageDraftRevision(
     title,
     ...description,
     implementsRevert: false,
-    ...kind ? autoApprovable(kind) : {},
+    ...kind ? autoApprovable(kind) : { autoApprovable: false },
   });
 }
 
@@ -1366,6 +1366,7 @@ async function stageSend(
         `${title} from this Fastmail account. Sending can't be undone.`, params),
       // Sending is irreversible: EmailSubmission has no "unsend".
       implementsRevert: false,
+      autoApprovable: false,
     });
   } catch (error) {
     logError("send.submitFailed", error, { actionId });
@@ -1614,6 +1615,7 @@ export class FastmailSessionImpl extends RpcTarget implements FastmailSession {
       title: "Delete Fastmail masked email",
       ...describeMaskedEmailDelete(masked),
       implementsRevert: false,
+      autoApprovable: false,
     });
   }
 

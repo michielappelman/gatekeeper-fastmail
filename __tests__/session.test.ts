@@ -112,7 +112,7 @@ describe("drafts through the session", () => {
     const send = submitted()[1];
     expect(send.title).toBe("Send email draft");
     expect(send.actionKind).toBeUndefined();
-    expect(send.autoApprovable).toBeUndefined();
+    expect(send.autoApprovable).toBe(false);
     expect(await session.listDrafts()).toEqual([]);
     await expect(draft.update({ subject: "Too late" })).rejects.toMatchObject({ code: "RESOURCE_NOT_FOUND" });
   });
@@ -127,7 +127,7 @@ describe("drafts through the session", () => {
   it("never marks a direct send auto-approvable", async () => {
     const { session, submitted } = setup();
     await session.send([{ email: "anna@example.com" }], "Hi", { text: "Hello" });
-    expect(submitted()[0].autoApprovable).toBeUndefined();
+    expect(submitted()[0].autoApprovable).toBe(false);
   });
 });
 

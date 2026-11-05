@@ -449,7 +449,7 @@ export class FastmailContactsSessionImpl extends RpcTarget implements FastmailCo
       title,
       ...description,
       implementsRevert: false,
-      ...kind ? { actionKind: kind, autoApprovable: true } : {},
+      ...kind ? { actionKind: kind, autoApprovable: true } : { autoApprovable: false },
     });
   }
 
