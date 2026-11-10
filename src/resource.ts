@@ -21,6 +21,7 @@
  */
 
 import type { SupportedResource } from "@gadgets/workshop-shared/gatekeeper";
+import { formatSubresourceId, parseSubresourceId } from "@gadgets/gatekeeper-kit/subresource-ids";
 import type { JmapFilter } from "./fastmail-api";
 import { FastmailError } from "./errors";
 
@@ -89,6 +90,51 @@ const JMAP_ID = /^[A-Za-z0-9_-]{1,255}$/;
 /** A JMAP keyword (RFC 8621 §4.1.1): printable ASCII except `( ) { ] % * " \`. */
 const JMAP_KEYWORD = /^[\x21-\x7e]{1,255}$/;
 const KEYWORD_FORBIDDEN = /[(){\]%*"\\]/;
+
+/**
+ * The JMAP account a read's data came from, per data type: the session's primary Mail account for
+ * everything a mailbox binding returns, its primary Contacts account for everything a contacts
+ * binding returns. One token may name different accounts for the two, so the kind is part of the
+ * ID: it says which of an observer's own primary accounts must be this account.
+ */
+export type FastmailAccountKind = "mail" | "contacts";
+
+function accountSubresource(kind: FastmailAccountKind, accountId: string): string {
+  // A grant that never recorded the id must fail the read, never report an empty or guessed one.
+  if (typeof accountId !== "string" || !JMAP_ID.test(accountId)) {
+    throw new FastmailError(
+      "AUTH_REQUIRED", `This Fastmail connection has no ${kind} account on record. Reconnect the account.`);
+  }
+  return formatSubresourceId({ namespace: kind, fragments: [{ name: "account", id: accountId }] });
+}
+
+/**
+ * What every mailbox read reports: `mail/account/<JMAP account id>`. A folder or saved-search
+ * binding narrows what the agent may reach, not who else may see it, so it reports the same ID.
+ */
+export function mailAccountSubresource(accountId: string): string {
+  return accountSubresource("mail", accountId);
+}
+
+/** What every contacts read reports: `contacts/account/<JMAP account id>`, for a group binding too. */
+export function contactsAccountSubresource(accountId: string): string {
+  return accountSubresource("contacts", accountId);
+}
+
+/** The account a reported subresource names, or `undefined` for an ID this gatekeeper never reports. */
+export function parseAccountSubresource(
+    subresource: string): { kind: FastmailAccountKind; accountId: string } | undefined {
+  let parsed: ReturnType<typeof parseSubresourceId>;
+  try {
+    parsed = parseSubresourceId(subresource);
+  } catch {
+    return undefined;
+  }
+  const { namespace, fragments } = parsed;
+  if (namespace !== "mail" && namespace !== "contacts") return undefined;
+  if (fragments.length !== 1 || fragments[0].name !== "account" || !JMAP_ID.test(fragments[0].id)) return undefined;
+  return { kind: namespace, accountId: fragments[0].id };
+}
 
 /** Builds a resource's canonical URL for `scope`. */
 export function toResourceUrl(scope: FastmailScope = MAILBOX_SCOPE): string {

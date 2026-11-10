@@ -19,6 +19,11 @@ export type FastmailAccountConfiguratorValues = {
   to?: string | null;
   subject?: string | null;
   text?: string | null;
+  /** A JMAP keyword the message must carry, such as `$flagged`. */
+  hasKeyword?: string | null;
+  /** Received at or after, and before, this date (`YYYY-MM-DD`) or UTC date-time. */
+  after?: string | null;
+  before?: string | null;
   /** Optionally, the folder a saved search is confined to. */
   searchFolderId?: string | null;
 };

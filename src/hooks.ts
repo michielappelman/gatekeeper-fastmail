@@ -21,6 +21,7 @@ import type {
 import { stripTrailingSlashes } from "@gadgets/workshop-shared/gatekeeper";
 import { constantTimeEqual } from "@gadgets/gatekeeper-kit/connect-nonce";
 import { FastmailError } from "./errors";
+import { errorCode, logger } from "./log";
 import {
   createPushSubscription,
   destroyPushSubscription,
@@ -532,11 +533,7 @@ function randomHex(bytes: number): string {
 }
 
 function logHook(event: string, message: string, error?: unknown): void {
-  console.warn(JSON.stringify({
-    tag: "fastmail", event: `hooks.${event}`, message,
-    code: error instanceof FastmailError ? error.code : undefined,
-    error: error === undefined ? undefined : error instanceof Error ? error.message : String(error),
-  }));
+  logger.warn(message, { event: `fastmail.hooks.${event}`, code: errorCode(error), error });
 }
 
 // ── Push ingest ─────────────────────────────────────────────────────

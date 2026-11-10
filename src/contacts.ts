@@ -29,6 +29,9 @@ import {
 } from "./contact-input";
 import { FastmailError } from "./errors";
 import {
+  accountAccessVerifier, admitObserver, authorizeContactsRead, historicalSubresources, type ObserverProps,
+} from "./observers";
+import {
   findContactCardByUid,
   getContactCards,
   getContactCardWithState,
@@ -43,6 +46,7 @@ import type { JmapContactCard } from "./fastmail-types";
 import type { UserAccount } from "./fastmail";
 import {
   ALL_CONTACTS_SCOPE,
+  contactsAccountSubresource,
   parseContactsResourceUrl,
   toContactsResourceUrl,
   type FastmailContactsScope,
@@ -65,7 +69,7 @@ import type {
 
 type Env = Cloudflare.Env;
 
-export type FastmailContactsGatekeeperImplProps = {
+export type FastmailContactsGatekeeperImplProps = ObserverProps & {
   userObjectId: string;
   scope: FastmailContactsScope;
 };
@@ -295,9 +299,34 @@ export class FastmailContactsGatekeeperImpl extends DurableObject<Env, FastmailC
     };
   }
 
-  /** Private-only, as the mailbox (see FastmailGatekeeperImpl.addObserver). */
+  /**
+   * Observers: private-only, as the mailbox. Every read reports the primary Contacts account it
+   * read (`contacts/account/<id>`, for a group binding too: a group narrows what the agent may
+   * reach, not who else may see it), and a collaborator passes only when their own Fastmail
+   * connection reads contacts from that same account.
+   */
+  readonly #verifyObserverAccess = accountAccessVerifier("contacts");
+
+  async verifyObserverAccess(
+      observers: { id: string; verifier: Fetcher<GatekeeperUserVerifier> }[],
+      subresources: string[]): Promise<{ allowedObserverIds: string[] }> {
+    return this.#verifyObserverAccess(observers, subresources);
+  }
+
+  /**
+   * See `historicalSubresources()`: an older binding exports the Contacts account its connection
+   * reads. The id comes from the account's own lookup, which fails rather than guess one.
+   */
+  async getHistoricalSubresources(): Promise<string[]> {
+    return historicalSubresources(
+      this.ctx.props,
+      async () => contactsAccountSubresource((await this.#userAccount().getContactsGrant()).accountId));
+  }
+
+  /** See `admitObserver()`: an older binding keeps refusing every observer. */
   async addObserver(_id: string, _user: Fetcher<GatekeeperUserVerifier>): Promise<void> {
-    throw new Error(
+    admitObserver(
+      this.ctx.props,
       "These Fastmail contacts cannot be shared with other users: they may only be observed by the " +
       "person who connected them.");
   }
@@ -346,6 +375,11 @@ export class FastmailContactsSessionImpl extends RpcTarget implements FastmailCo
     }
   }
 
+  /** As `#call()`, also returning the Contacts account the data came from, for the read to report. */
+  #read<T>(fn: (grant: ContactsGrant) => Promise<T>): Promise<{ value: T; source: ContactsGrant }> {
+    return this.#call(async grant => ({ value: await fn(grant), source: grant }));
+  }
+
   /** The group a call is confined to: the binding's own, or the caller's within a whole-book binding. */
   #groupFor(groupId: string | undefined): string | undefined {
     if (this.#scope.kind === "all") {
@@ -357,10 +391,10 @@ export class FastmailContactsSessionImpl extends RpcTarget implements FastmailCo
   }
 
   async listGroups(): Promise<FastmailContactGroup[]> {
-    const groups = await this.#call(async grant => this.#scope.kind === "all"
+    const { value: groups, source } = await this.#read(async grant => this.#scope.kind === "all"
       ? await listContactGroups(grant.apiUrl, grant.apiToken, grant.accountId)
       : [await loadGroup(grant, this.#scope.groupId)]);
-    await this.#approvalQueue.authorizeObservation({
+    await authorizeContactsRead(this.#approvalQueue, source, {
       title: "List Fastmail contact groups",
       description: `Read ${groups.length} Fastmail contact group(s).`,
     });
@@ -372,8 +406,8 @@ export class FastmailContactsSessionImpl extends RpcTarget implements FastmailCo
     if (scope.kind !== "group") {
       throw new FastmailError("INVALID_RESOURCE", "This binding covers every contact; use listGroups().");
     }
-    const group = await this.#call(grant => loadGroup(grant, scope.groupId));
-    await this.#approvalQueue.authorizeObservation({
+    const { value: group, source } = await this.#read(grant => loadGroup(grant, scope.groupId));
+    await authorizeContactsRead(this.#approvalQueue, source, {
       title: "Read Fastmail contact group",
       description: `Read the Fastmail contact group "${groupName(group)}".`,
     });
@@ -385,10 +419,13 @@ export class FastmailContactsSessionImpl extends RpcTarget implements FastmailCo
     const group = this.#groupFor(groupId);
     const approvalQueue = this.#approvalQueue.dup();
     const call = this.#call.bind(this);
+    // The account of every page fetched, since pages are authorized after they are buffered.
+    const sources = new Set<string>();
     return new OffsetCursor<FastmailContact>({
       pageSize: 50,
       dispose: () => approvalQueue[Symbol.dispose](),
       fetchPage: (offset, limit) => call(async grant => {
+        sources.add(grant.accountId);
         // Groups are dropped by `retain`, not by the query: Fastmail mis-parses a `kind` condition
         // nested in a FilterOperator (it hoists `kind` to the operator itself, so
         // NOT{kind: group} matches nothing), while `uid` and `text` conditions nest correctly.
@@ -407,7 +444,8 @@ export class FastmailContactsSessionImpl extends RpcTarget implements FastmailCo
       }),
       // The walk advances by the raw page, so a page of only groups doesn't end it early.
       retain: page => page.filter(contact => contact.kind !== "group"),
-      authorizePage: (items, { terminal }) => approvalQueue.authorizeObservation({
+      // Every page reports the account, an empty one included: "none" is the address book's answer too.
+      authorizePage: (items, { terminal }) => authorizeContactsRead(approvalQueue, sources, {
         title: "List Fastmail contacts",
         description: terminal && items.length === 0
           ? "Listed Fastmail contacts; there were none matching."
@@ -427,8 +465,9 @@ export class FastmailContactsSessionImpl extends RpcTarget implements FastmailCo
   }
 
   async getContact(id: string): Promise<FastmailContact> {
-    const contact = toAgentContact(await this.#call(grant => scopedCard(grant, this.#scope, id)));
-    await this.#approvalQueue.authorizeObservation({
+    const { value: card, source } = await this.#read(grant => scopedCard(grant, this.#scope, id));
+    const contact = toAgentContact(card);
+    await authorizeContactsRead(this.#approvalQueue, source, {
       title: "Read Fastmail contact",
       description: `Read the Fastmail contact "${contact.name}".`,
     });

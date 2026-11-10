@@ -46,6 +46,8 @@ src/resource.ts       Resource URLs: mailbox (whole, folder, saved search) and c
 src/contacts.ts       Contacts resource: its gatekeeper DO, session, apply, configurator RPC
 src/contact-input.ts  Agent contact input → JSContact card properties, with validation
 src/scope.ts          ScopeGuard: what a binding admits, enforced on every path
+src/observers.ts      Who else may see a read: typed read helpers, the verifier check, legacy bindings
+src/log.ts            The package's structured logger
 src/cache.ts          Folder cache, pending actions, simulated keyword overlays, draft records
 src/drafts.ts         Draft revision ordering: what the agent sees, apply and reject
 src/errors.ts         Stable FastmailErrorCode mapping
@@ -53,7 +55,7 @@ src/hooks.ts          New-mail hooks: controller, per-connection driver DO, push
 src/hook-delivery-queue.ts  Per-hook retrying delivery queue (copied from gatekeeper-google)
 src/webpush.ts        Web Push (RFC 8291 aes128gcm) key generation and decryption
 src/attachments.ts    Outgoing attachments: stored by SHA-256 until approval, uploaded on apply
-src/configurator/     Zero-field whole-mailbox configurator source/types
+src/configurator/     Mailbox and contacts scope configurators: source and iframe-facing types
 __tests__/             JMAP, resource, cache, and configurator tests
 ```
 
@@ -85,7 +87,7 @@ __tests__/             JMAP, resource, cache, and configurator tests
   capability and a usable sender identity (`requireSender()`). A grant without them is advertised
   as `FastmailDraftOnlySession`, which has no send methods.
 - Every read path authorizes observation through `ApprovalQueue`, including cached and simulated
-  results. Every mutation is queued for approval, except `createMaskedEmail()`, which by design
+  results, with `authorizeMailRead()` or `authorizeContactsRead()`. Every mutation is queued for approval, except `createMaskedEmail()`, which by design
   creates the address immediately (it only authorizes observation). Draft changes, read state,
   keywords and moves carry an `actionKind` and `autoApprovable: true`, so a user may opt in to
   applying them automatically; anything that sends mail, and `deleteMaskedEmail()`, must never carry
@@ -94,8 +96,14 @@ __tests__/             JMAP, resource, cache, and configurator tests
   `UserAccount.getMaskedEmailGrant()`) is whole-mailbox only (`requireWholeMailbox`), absent from the
   scoped session types. Deleting sets `state: "deleted"`; an apply that finds the address gone is a
   no-op.
-- Mailbox bindings are private to the connecting account. Observer sharing is intentionally
-  rejected.
+- Mailbox and contacts bindings are private to the connected Fastmail account. Every read, cursor
+  page and hook delivery reports that account through the helpers in `src/observers.ts`
+  (`mail/account/<id>` or `contacts/account/<id>`, built in `src/resource.ts`); never call
+  `authorizeObservation()` directly, and never report a folder, search or group instead. A
+  collaborator passes `verifyObserverAccess()` only when their own connection is to the same
+  account. A grant that can't name its account fails the read; it never reports an empty or guessed
+  id. A binding without the `reportsSubresources` prop predates this: its `addObserver()` must keep
+  throwing, and `getHistoricalSubresources()` must keep exporting its account.
 - `moveToFolder()` takes a Mailbox id. Use `listFolders()` and the stable `role` field to find
   archive/trash/etc.; do not add Gmail-style `archive()` or `trash()` shortcuts.
 - Mutations are not automatically reversible. Do not claim that sending, moving, or keyword edits

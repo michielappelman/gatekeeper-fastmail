@@ -204,7 +204,10 @@ A whole-mailbox guard admits everything without a network round trip.
 
 The configurator (`src/configurator/fastmail-account-configurator-ui.tsx`) offers the three modes.
 It loads the folder list through the configurator RPC, which also mints and parses the resource URL
-(`FastmailAccountConfiguratorUI`), so the sandboxed module never re-implements the encoding.
+(`FastmailAccountConfiguratorUI`), so the sandboxed module never re-implements the encoding. A known
+resource URL (an agent's connection request, say) opens the form pre-filled: every condition a
+saved-search URL can carry has a field, so the form mints the same URL back. A notice says who else
+can see what the connection reads.
 
 ## Contacts
 
@@ -264,7 +267,8 @@ the exact JSContact card for a creation, and for an edit the requested changes a
   removes the contact from the whole account.
 
 The configurator (`src/configurator/fastmail-contacts-configurator-ui.tsx`) offers all contacts or
-one group, loading groups through `FastmailContactsConfiguratorUI`.
+one group, loading groups through `FastmailContactsConfiguratorUI`. It pre-fills from a known
+resource URL in both modes.
 
 ## Drafts and sending
 
@@ -461,9 +465,19 @@ The driver learns of new mail in two ways:
 - **Masked Email.** Creating addresses is the only unapproved write. It needs the token's Masked
   Email scope, is limited to whole-mailbox bindings, and can't read or send mail. Deleting one
   always waits for a person.
-- **Observers.** Strategy A (private-only, see the `write-gatekeeper` skill's "Observer
-  verification"): Fastmail exposes no per-observer ACL on a personal mailbox to check a second
-  account against, so `addObserver()` always throws, as in the Google and Jottacloud gatekeepers.
+- **Observers.** Private-only (strategy A in the `write-gatekeeper` skill's "Observer
+  verification"): Fastmail exposes no per-folder or per-contact ACL to check another person
+  against. Every read, cursor page and hook delivery reports the JMAP account it read as its
+  subresource: `mail/account/<id>` (the token's primary Mail account) for everything a mailbox
+  binding returns, masked addresses included, and `contacts/account/<id>` (its primary Contacts
+  account, which can differ) for everything a contacts binding returns. A folder, saved-search or
+  group binding narrows what the agent can reach, not who may see it, so it reports the account
+  too. `verifyObserverAccess()` lets a collaborator see a read only when their own Fastmail
+  connection is to that same account for the same kind (`FastmailVerifier` compares the id stored
+  with their grant), and fails the check, rather than deny, when their connection can't say. A
+  binding made before this (no `reportsSubresources` prop) still refuses every observer in
+  `addObserver()`, as it always did, and `getHistoricalSubresources()` exports its account; a newer
+  binding has no history and its `addObserver()` does nothing.
 - **Push endpoint.** The push path is unauthenticated by design (see below). Each subscription URL
   carries a 256-bit secret, a push is acted on only if it decrypts with that subscription's keys,
   and even then it carries only state strings. A forged push could at most make the driver read the

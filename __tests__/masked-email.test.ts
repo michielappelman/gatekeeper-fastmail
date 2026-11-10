@@ -46,6 +46,8 @@ function setup(existing: Record<string, unknown>[] = [], guard?: ScopeGuard) {
   const kv = new Map<string, unknown>();
   const account = {
     getMaskedEmailGrant: async () => GRANT,
+    // The mailbox's own account, which masked email reads report.
+    getGrant: async () => GRANT,
     noteCredentialsExpired: async () => {},
   };
   const session = new FastmailSessionImpl(

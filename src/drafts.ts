@@ -14,6 +14,7 @@ import {
 } from "./cache";
 import { attachmentSummaries, uploadAttachments } from "./attachments";
 import { FastmailError } from "./errors";
+import { errorCode, logger } from "./log";
 import {
   destroyEmails,
   findDraftsMailboxId,
@@ -259,10 +260,7 @@ export function rejectDraftRevision(kv: CacheKv, actionId: number, draftId: stri
 }
 
 function logCleanupFailure(event: string, error: unknown, actionId: number): void {
-  // Same shape as `logError()` in ./fastmail.ts.
-  console.error(JSON.stringify({
-    tag: "fastmail", event: `apply.${event}`, actionId,
-    code: error instanceof FastmailError ? error.code : undefined,
-    error: error instanceof Error ? error.message : String(error),
-  }));
+  logger.error("a Fastmail cleanup after an applied action failed", {
+    event: `fastmail.apply.${event}`, code: errorCode(error), actionId, error,
+  });
 }

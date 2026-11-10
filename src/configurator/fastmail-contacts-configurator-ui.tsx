@@ -1,4 +1,4 @@
-import { Autocomplete, Field, h, RadioCards, Section, type ConfiguratorUISpec } from "@gadgets/configurator-ui";
+import { Autocomplete, Field, h, Notice, RadioCards, Section, type ConfiguratorUISpec } from "@gadgets/configurator-ui";
 import type {
   FastmailContactsConfiguratorRpc,
   FastmailContactsConfiguratorValues,
@@ -17,8 +17,14 @@ export default {
     return false;
   },
 
-  initialValuesFromResourceUrl({ resourceUrl, ui }) {
-    return ui.valuesFromResourceUrl(resourceUrl);
+  // The inverse of `resourceUrl()`: the gatekeeper parses the URL it would mint. A URL it does not
+  // recognize leaves the form at its defaults.
+  async initialValuesFromResourceUrl({ resourceUrl, ui }) {
+    try {
+      return await ui.valuesFromResourceUrl(resourceUrl);
+    } catch {
+      return {};
+    }
   },
 
   resourceUrl({ values, ui }) {
@@ -42,6 +48,11 @@ export default {
           }}
         />
       </Field>
+
+      <Notice>
+        Contacts read through this connection stay private to this Fastmail account. People you share
+        a chat or gadget with see what it read only if they connected the same Fastmail account.
+      </Notice>
 
       {mode === "group" && <Field label="Group" description="Contacts added to the group later become visible; removed ones disappear.">
         <Autocomplete

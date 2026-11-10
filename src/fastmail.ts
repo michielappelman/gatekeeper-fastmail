@@ -67,6 +67,11 @@ import {
 import { collectAttachmentGarbage, prepareAttachments, uploadAttachments } from "./attachments";
 import { bulkSignals } from "./bulk";
 import { FastmailError } from "./errors";
+import { errorCode, logger } from "./log";
+import {
+  accountAccessVerifier, admitObserver, authorizeMailRead, historicalSubresources,
+  type FastmailVerifierApi, type ObserverProps,
+} from "./observers";
 import { assertMarkdownConvertible, convertToMarkdown } from "./markdown";
 import {
   downloadBlob,
@@ -117,7 +122,9 @@ import {
   parseContactsResourceUrl,
   parseResourceUrl,
   SUPPORTED_RESOURCES,
+  mailAccountSubresource,
   toResourceUrl,
+  type FastmailAccountKind,
   type FastmailScope,
 } from "./resource";
 import {
@@ -185,13 +192,12 @@ function plainInline(text: string): string {
   return text.replace(/[\r\n"`*_[\]<>]/g, " ").trim();
 }
 
-/** One structured line per failure, greppable in `wrangler tail` output by `"tag":"fastmail"`. */
-function logError(event: string, error: unknown, fields: Record<string, unknown> = {}): void {
-  console.error(JSON.stringify({
-    tag: "fastmail", event, ...fields,
-    code: error instanceof FastmailError ? error.code : undefined,
-    error: errorMessage(error),
-  }));
+/** One structured line per failure, under the event `fastmail.<event>`. */
+function logError(
+    event: string, error: unknown, fields: { actionId?: number; kind?: string; facetId?: string } = {}): void {
+  logger.error("a Fastmail operation failed", {
+    event: `fastmail.${event}`, code: errorCode(error), ...fields, error,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -511,6 +517,17 @@ export class UserAccount extends DurableObject<Env> {
     return { apiUrl: grant.apiUrl, apiToken: grant.apiToken, accountId: grant.maskedEmailAccountId };
   }
 
+  /**
+   * The JMAP account this connection reads for `kind`, as its reads report it (see `observers.ts`):
+   * what a verifier compares when this account's owner is the observer. Throws when the connection
+   * can't say; never returns an empty or guessed id.
+   */
+  async getAccountId(kind: FastmailAccountKind): Promise<string> {
+    const accountId = kind === "contacts" ? (await this.getContactsGrant()).accountId : (await this.getGrant()).accountId;
+    if (!accountId) throw new FastmailError("AUTH_REQUIRED", "This Fastmail connection has no account on record.");
+    return accountId;
+  }
+
   /** Called by a session when a live JMAP call comes back 401, since there is no refresh to retry
    * first — a rejected token here means it was revoked or deleted in Fastmail's own settings. */
   async noteCredentialsExpired(): Promise<void> {
@@ -569,14 +586,16 @@ export class FastmailGatekeeperUserImpl extends WorkerEntrypoint<Env, FastmailGa
   }> {
     if (isContactsResourceUrl(url)) {
       const props: FastmailContactsGatekeeperImplProps = {
-        userObjectId: this.ctx.props.userObjectId, scope: parseContactsResourceUrl(url),
+        userObjectId: this.ctx.props.userObjectId, scope: parseContactsResourceUrl(url), reportsSubresources: true,
       };
       return {
         class: this.ctx.exports.FastmailContactsGatekeeperImpl({ props }), resource: FASTMAIL_CONTACTS_RESOURCE,
       };
     }
     const scope = parseResourceUrl(url);
-    const props: FastmailGatekeeperImplProps = { userObjectId: this.ctx.props.userObjectId, scope };
+    const props: FastmailGatekeeperImplProps = {
+      userObjectId: this.ctx.props.userObjectId, scope, reportsSubresources: true,
+    };
     return { class: this.ctx.exports.FastmailGatekeeperImpl({ props }), resource: FASTMAIL_RESOURCE };
   }
 
@@ -622,21 +641,43 @@ export class FastmailGatekeeperUserImpl extends WorkerEntrypoint<Env, FastmailGa
     return {};
   }
 
-  /** Strategy A (private-only, see FastmailGatekeeperImpl.addObserver): the verifier is never
-   * consulted, but the overseer mints one on every collaborator open, so this must still resolve. */
+  /** The verifier answers for this account when its owner is a collaborator on someone else's read. */
   @skipRpcValidation()
   async getVerifier(): Promise<Fetcher<GatekeeperUserVerifier>> {
-    return this.ctx.exports.FastmailVerifier({});
+    const props: FastmailVerifierProps = { userObjectId: this.ctx.props.userObjectId };
+    return this.ctx.exports.FastmailVerifier({ props });
   }
 }
 
+// ---------------------------------------------------------------------------
+// Verifier: names the JMAP account an observer's own connection reads. A mailbox and its contacts
+// are that account's alone, so a collaborator passes only when their connection is to the same
+// account (one person who connected it twice, or two people sharing one Fastmail login).
+
+/** Absent on a verifier minted before reads reported their account; such a one cannot answer. */
+type FastmailVerifierProps = { userObjectId?: string };
+
 @validateRpc()
-export class FastmailVerifier extends WorkerEntrypoint<Env> implements GatekeeperUserVerifier {
+export class FastmailVerifier extends WorkerEntrypoint<Env, FastmailVerifierProps> implements FastmailVerifierApi {
   verify(): void {}
+
+  /**
+   * The stored account id, not a live probe: a token revoked since is not noticed here, but it
+   * still names the same account. Anything that keeps it from answering throws, which the caller
+   * treats as indeterminate rather than as a denial.
+   */
+  async accountId(kind: FastmailAccountKind): Promise<string> {
+    const { userObjectId } = this.ctx.props ?? {};
+    if (!userObjectId) throw new Error("This Fastmail verifier names no connection.");
+    if (kind !== "mail" && kind !== "contacts") throw new TypeError("Unknown Fastmail account kind.");
+    return this.ctx.exports.UserAccount.get(this.ctx.exports.UserAccount.idFromString(userObjectId))
+      .getAccountId(kind);
+  }
 }
 
 // ---------------------------------------------------------------------------
-// Resource configurator — whole-mailbox has no inputs; just reports the canonical URL.
+// Resource configurator: the whole mailbox, one folder, or one saved search. It mints and reads back
+// the resource URL, so the sandboxed form never duplicates that encoding.
 
 @validateRpc()
 export class FastmailAccountConfiguratorUI extends RpcTarget implements FastmailAccountConfiguratorRpc {
@@ -679,9 +720,11 @@ export class FastmailAccountConfiguratorUI extends RpcTarget implements Fastmail
     const scope = parseResourceUrl(resourceUrl);
     if (scope.kind === "folder") return { mode: "folder", folderId: scope.folderId };
     if (scope.kind === "search") {
-      const { from, to, subject, text, folderId } = scope.filter;
+      // Every condition a search URL can carry, so the form mints the same URL back.
+      const { from, to, subject, text, hasKeyword, after, before, folderId } = scope.filter;
       return {
         mode: "search", from: from ?? null, to: to ?? null, subject: subject ?? null, text: text ?? null,
+        hasKeyword: hasKeyword ?? null, after: after ?? null, before: before ?? null,
         searchFolderId: folderId ?? null,
       };
     }
@@ -704,6 +747,9 @@ export function scopeFromConfiguratorValues(values: FastmailAccountConfiguratorV
         to: values.to ?? undefined,
         subject: values.subject ?? undefined,
         text: values.text ?? undefined,
+        hasKeyword: values.hasKeyword ?? undefined,
+        after: values.after ?? undefined,
+        before: values.before ?? undefined,
         folderId: values.searchFolderId ?? undefined,
       }),
     };
@@ -714,7 +760,7 @@ export function scopeFromConfiguratorValues(values: FastmailAccountConfiguratorV
 // ---------------------------------------------------------------------------
 // GatekeeperImpl DO — the connected account's whole mailbox, bound to one Gadget.
 
-type FastmailGatekeeperImplProps = {
+type FastmailGatekeeperImplProps = ObserverProps & {
   userObjectId: string;
   /** What this binding may see; absent on facets bound before scopes existed, which are whole-mailbox. */
   scope?: FastmailScope;
@@ -1125,13 +1171,29 @@ export class FastmailGatekeeperImpl extends DurableObject<Env, FastmailGatekeepe
   }
 
   /**
-   * Observer tracking — strategy A (private-only, see write-gatekeeper skill "Observer
-   * verification"). A bound mailbox is one person's private email and Fastmail gives us no
-   * per-observer ACL oracle to check another connected account against, so no collaborator may
-   * observe data read through this binding.
+   * Observers: private-only. A bound mailbox is one account's private email, and Fastmail gives no
+   * per-folder ACL to check another person against, so every read reports the primary Mail account
+   * it read (`mail/account/<id>`, for a folder or search binding too) and a collaborator passes only
+   * when their own Fastmail connection is to that same account.
    */
+  readonly #verifyObserverAccess = accountAccessVerifier("mail");
+
+  async verifyObserverAccess(
+      observers: { id: string; verifier: Fetcher<GatekeeperUserVerifier> }[],
+      subresources: string[]): Promise<{ allowedObserverIds: string[] }> {
+    return this.#verifyObserverAccess(observers, subresources);
+  }
+
+  /** See `historicalSubresources()`: an older binding exports the Mail account its connection reads. */
+  async getHistoricalSubresources(): Promise<string[]> {
+    return historicalSubresources(
+      this.ctx.props, async () => mailAccountSubresource((await this.#userAccount().getGrant()).accountId));
+  }
+
+  /** See `admitObserver()`: an older binding keeps refusing every observer. */
   async addObserver(_id: string, _user: Fetcher<GatekeeperUserVerifier>): Promise<void> {
-    throw new Error(
+    admitObserver(
+      this.ctx.props,
       "This Fastmail mailbox cannot be shared with other users: it may only be observed by the " +
       "person who connected it.");
   }
@@ -1429,20 +1491,20 @@ export class FastmailSessionImpl extends RpcTarget implements FastmailSession {
 
   async listFolders(): Promise<FastmailFolder[]> {
     const now = Date.now();
+    const grant = await this.#account.getGrant();
     const cached = getCachedFolders(this.#kv, now);
     if (cached) {
-      await this.#approvalQueue.authorizeObservation({
+      await authorizeMailRead(this.#approvalQueue, grant, {
         title: "List Fastmail folders",
         description: "List the folders in this Fastmail mailbox (cached).",
       });
       return this.#guard.visibleFolders(cached).map(toAgentFolder);
     }
 
-    const grant = await this.#account.getGrant();
     const folders = await this.#call(() =>
       listMailboxes(grant.apiUrl, grant.apiToken, grant.accountId, grant.hasSubmission));
     putCachedFolders(this.#kv, folders, now);
-    await this.#approvalQueue.authorizeObservation({
+    await authorizeMailRead(this.#approvalQueue, grant, {
       title: "List Fastmail folders",
       description: "List the folders in this Fastmail mailbox.",
     });
@@ -1456,16 +1518,20 @@ export class FastmailSessionImpl extends RpcTarget implements FastmailSession {
     const kv = this.#kv;
     const account = this.#account;
     const call = this.#call.bind(this);
+    // The account of every page fetched, since pages are authorized after they are buffered.
+    const sources = new Set<string>();
     return new OffsetCursor<FastmailThreadEntry>({
       pageSize: 25,
       dispose: () => approvalQueue[Symbol.dispose](),
       fetchPage: async (offset, limit) => {
         const grant = await account.getGrant();
+        sources.add(grant.accountId);
         const raw = await call(() => queryThreadPage(
           grant.apiUrl, grant.apiToken, grant.accountId, grant.hasSubmission, filter, offset, limit));
         return raw.map(entry => toThreadEntry(entry, getSimulatedKeywords(kv, entry.id)));
       },
-      authorizePage: (items, { terminal }) => approvalQueue.authorizeObservation({
+      // Every page reports the account, an empty one included: "none" is the mailbox's answer too.
+      authorizePage: (items, { terminal }) => authorizeMailRead(approvalQueue, sources, {
         title: "List Fastmail threads",
         description: terminal && items.length === 0
           ? "Listed Fastmail threads; there were none matching."
@@ -1493,11 +1559,13 @@ export class FastmailSessionImpl extends RpcTarget implements FastmailSession {
     const filter = this.#guard.listFilter(caller);
     const ctx = { ...this.#ctx, approvalQueue: this.#approvalQueue.dup() };
     const call = this.#call.bind(this);
+    const sources = new Set<string>();
     return new OffsetCursor<FastmailMessageEntry>({
       pageSize: 25,
       dispose: () => ctx.approvalQueue[Symbol.dispose](),
       fetchPage: async (offset, limit) => {
         const grant = await ctx.account.getGrant();
+        sources.add(grant.accountId);
         const raw = await call(() => queryMessagePage(
           grant.apiUrl, grant.apiToken, grant.accountId, grant.hasSubmission, filter, offset, limit));
         const visible = await visibleFolderIds(ctx, grant);
@@ -1505,7 +1573,7 @@ export class FastmailSessionImpl extends RpcTarget implements FastmailSession {
           entry, getSimulatedKeywords(ctx.kv, entry.id),
           new FastmailMessageRefImpl({ ...ctx, approvalQueue: ctx.approvalQueue.dup() }, entry.id), visible));
       },
-      authorizePage: (items, { terminal }) => ctx.approvalQueue.authorizeObservation({
+      authorizePage: (items, { terminal }) => authorizeMailRead(ctx.approvalQueue, sources, {
         title: "List Fastmail messages",
         description: terminal && items.length === 0
           ? "Listed Fastmail messages; there were none matching."
@@ -1579,7 +1647,8 @@ export class FastmailSessionImpl extends RpcTarget implements FastmailSession {
     const grant = await this.#call(() => this.#account.getMaskedEmailGrant());
     const list = await this.#call(() => getMaskedEmails(grant.apiUrl, grant.apiToken, grant.accountId));
     const live = list.filter(masked => masked.state !== "deleted");
-    await this.#approvalQueue.authorizeObservation({
+    // Masked addresses deliver into this mailbox, so they are reported as the mailbox's account.
+    await authorizeMailRead(this.#approvalQueue, await this.#account.getGrant(), {
       title: "List Fastmail masked emails",
       description: `Read ${live.length} Fastmail masked email address(es).`,
     });
@@ -1592,7 +1661,7 @@ export class FastmailSessionImpl extends RpcTarget implements FastmailSession {
     const grant = await this.#call(() => this.#account.getMaskedEmailGrant());
     // Not an approval: creating a masked address is deliberately immediate. It only records that
     // the agent learned the new address.
-    await this.#approvalQueue.authorizeObservation({
+    await authorizeMailRead(this.#approvalQueue, await this.#account.getGrant(), {
       title: "Create a Fastmail masked email",
       description: `Create a new Fastmail masked email address${input.forDomain ? ` for ${input.forDomain}` : ""}.`,
     });
@@ -1636,7 +1705,8 @@ export class FastmailSessionImpl extends RpcTarget implements FastmailSession {
     for (const email of emails) {
       if (!held.has(email.id)) drafts.push(nativeDraftInfo(email));
     }
-    await this.#approvalQueue.authorizeObservation({
+    // Drafts held here may quote mail (a reply, a forward) and adopted ones came from Fastmail.
+    await authorizeMailRead(this.#approvalQueue, await this.#account.getGrant(), {
       title: "List Fastmail drafts",
       description: this.#guard.restricted
         ? `Listed ${drafts.length} draft(s) created through this connection.`
@@ -1835,7 +1905,9 @@ export class FastmailHookDeliveryImpl extends RpcTarget implements FastmailHookD
 
     const visible = await visibleFolderIds({ account: this.account, kv: this.kv, guard: this.guard }, grant);
     const message = toAgentMessage(email, getSimulatedKeywords(this.kv, email.id), visible);
-    await approvalQueue.authorizeObservation({
+    // From the grant this delivery read with, never from the registration: a hook bound before a
+    // reconnect reports the account it reads now.
+    await authorizeMailRead(approvalQueue, grant, {
       title: `New Fastmail message: ${message.subject}`.slice(0, 200),
       description: "Read a new message this hook watches for: its sender, recipients, " +
         "date, subject, keywords, body, and attachments' names.",
@@ -1934,7 +2006,7 @@ class MessageSet {
   async messages(): Promise<FastmailMessage[]> {
     const grant = await this.ctx.account.getGrant();
     const emails = await this.emails(grant);
-    await this.ctx.approvalQueue.authorizeObservation({
+    await authorizeMailRead(this.ctx.approvalQueue, grant, {
       title: this.noun === "thread" ? "Read Fastmail thread" : "Read Fastmail message",
       description: this.noun === "thread"
         ? `Read ${emails.length} message(s) in this thread.`
@@ -1999,7 +2071,7 @@ class MessageSet {
     const content = await this.#call(() => downloadBlob(
       grant.downloadUrlTemplate, grant.apiToken, grant.accountId, blobId,
       attachment.name ?? "attachment", attachment.type));
-    await this.ctx.approvalQueue.authorizeObservation({
+    await authorizeMailRead(this.ctx.approvalQueue, grant, {
       title: "Download Fastmail attachment",
       description: `Downloaded ${attachment.name ?? blobId} (${content.byteLength} bytes).`,
     });
@@ -2019,7 +2091,7 @@ class MessageSet {
 
     const cached = getCachedAttachmentMarkdown(this.ctx.kv, blobId);
     if (cached) {
-      await this.ctx.approvalQueue.authorizeObservation({
+      await authorizeMailRead(this.ctx.approvalQueue, grant, {
         title: "Download Fastmail attachment as Markdown",
         description: `Converted ${attachment.name ?? blobId} to Markdown (cached).`,
       });
@@ -2032,7 +2104,7 @@ class MessageSet {
     const markdown = await convertToMarkdown(this.ctx.ai, attachment.name ?? blobId, attachment.type, content);
     const result: FastmailMarkdownContent = { markdown, sourceMimeType: attachment.type };
     putCachedAttachmentMarkdown(this.ctx.kv, blobId, result);
-    await this.ctx.approvalQueue.authorizeObservation({
+    await authorizeMailRead(this.ctx.approvalQueue, grant, {
       title: "Download Fastmail attachment as Markdown",
       description: `Converted ${attachment.name ?? blobId} to Markdown (${content.byteLength} bytes source).`,
     });
@@ -2256,7 +2328,7 @@ export class FastmailMessageRefImpl extends RpcTarget implements FastmailMessage
     await this.#set.admitted(grant);
     const headers = await callFastmail(this.#ctx.account, () => getEmailHeaders(
       grant.apiUrl, grant.apiToken, grant.accountId, grant.hasSubmission, this.#emailId));
-    await this.#ctx.approvalQueue.authorizeObservation({
+    await authorizeMailRead(this.#ctx.approvalQueue, grant, {
       title: "Read Fastmail message headers",
       description: `Read all ${headers.length} header field(s) of one message.`,
     });
@@ -2408,7 +2480,7 @@ export class FastmailDraftImpl extends RpcTarget implements FastmailSendableDraf
 
   async getMetadata(): Promise<FastmailDraftInfo> {
     const { record, content, at } = currentDraft(this.#kv, this.#draftId);
-    await this.#approvalQueue.authorizeObservation({
+    await authorizeMailRead(this.#approvalQueue, await this.#account.getGrant(), {
       title: "Read Fastmail draft",
       description: "Read a draft's addressees and subject.",
     });
@@ -2417,7 +2489,7 @@ export class FastmailDraftImpl extends RpcTarget implements FastmailSendableDraf
 
   async getContent(): Promise<{ text?: string; html?: string }> {
     const { content } = currentDraft(this.#kv, this.#draftId);
-    await this.#approvalQueue.authorizeObservation({
+    await authorizeMailRead(this.#approvalQueue, await this.#account.getGrant(), {
       title: "Read Fastmail draft",
       description: "Read a draft's body.",
     });
